@@ -1,0 +1,449 @@
+From 975dac36754717e0137ec51a360b92425de2e237 Mon Sep 17 00:00:00 2001
+From: Sabarinathan Arthanari <tmasabari@gmail.com>
+Date: Wed, 23 Dec 2026 00:18:46 +0530
+Subject: [PATCH] sched: add hybrid-agree, hybrid-depth, and cross-session
+ suffix corpus for DFlash2
+
+---
+ core/config.cpp           |  16 +++
+ core/rad_core.h           |   4 +
+ core/sched/corpus_index.h | 215 ++++++++++++++++++++++++++++++++++++++
+ core/sched/scheduler.cpp  |  42 +++++++-
+ core/sched/scheduler.h    |  14 +++
+ tests/config_test.cpp     |  14 +++
+ 6 files changed, 301 insertions(+), 4 deletions(-)
+ create mode 100644 core/sched/corpus_index.h
+
+diff --git a/core/config.cpp b/core/config.cpp
+index 7283196..6407343 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -1215,6 +1215,22 @@ const std::vector<ConfigOpt>& config_opts() {
+         opt_int("--draft-hybrid-match", "N",
+                 "the lookup match --draft-hybrid needs, in tokens (default 8,\n1 to 256)",
+                 &Config::draft_hybrid_match, 1, 256),
++        opt_int("--draft-hybrid-agree", "N",
++                "require the first N tokens of a --draft-hybrid lookup to match\n"
++                "the draft head before replacing it (default 0, off; 0 to 64)",
++                &Config::draft_hybrid_agree, 0, 64),
++        opt_int("--draft-hybrid-depth", "N",
++                "max draft tokens a --draft-hybrid lookup may propose (default 0,\n"
++                "use head depth; clamped to --num-speculative-tokens)",
++                &Config::draft_hybrid_depth, 0, 64),
++        opt_int("--draft-hybrid-corpus-tokens", "N",
++                "cross-session suffix ring capacity in tokens for --draft-hybrid\n"
++                "(default 0, off; up to 4194304)",
++                &Config::draft_hybrid_corpus_tokens, 0, 4194304),
++        opt_str("--draft-hybrid-corpus-file", "PATH",
++                "optional binary file to persist the --draft-hybrid suffix corpus\n"
++                "across restarts (default off)",
++                &Config::draft_hybrid_corpus_file, "off"),
+         opt_bool("--dspark-walk", "MODE",
+                 "off (default) | on -- DeepSeek-V4.1's DSpark drafter walks its\n"
+                 "Markov tables over the whole vocabulary, as the reference\n"
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 46efe0b..fc13f74 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -1427,6 +1427,10 @@ struct Config {
+      * scheduler's hybrid_). On by default; a deployment without a chain head turns it off. */
+     bool    draft_hybrid = true;
+     int     draft_hybrid_match = 8;
++    int     draft_hybrid_agree = 0;         /* --draft-hybrid-agree: first N tokens must match head (0 = off) */
++    int     draft_hybrid_depth = 0;         /* --draft-hybrid-depth: lookup draft cap when hybrid wins (0 = head depth) */
++    int     draft_hybrid_corpus_tokens = 0; /* --draft-hybrid-corpus-tokens: cross-session suffix ring size (0 = off) */
++    std::string draft_hybrid_corpus_file;   /* --draft-hybrid-corpus-file: optional 0600 persistence path */
+     /* --dspark-walk: DeepSeek-V4.1's DSpark drafter walks its Markov tables over the whole
+      * vocabulary (RadBuildCtx::dspark_walk). Off by default: the walk re-ranks the head's top
+      * candidates. */
+diff --git a/core/sched/corpus_index.h b/core/sched/corpus_index.h
+new file mode 100644
+index 0000000..8dd35b1
+--- /dev/null
++++ b/core/sched/corpus_index.h
+@@ -0,0 +1,215 @@
++#pragma once
++#include <algorithm>
++#include <cerrno>
++#include <cstdint>
++#include <cstdio>
++#include <fcntl.h>
++#include <string>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <vector>
++
++namespace rad {
++
++/* Lightweight cross-session suffix ring buffer for --draft-hybrid.
++ * Ingests tokens from finished requests and proposes continuations when
++ * in-prompt lookup misses, giving cold sessions immediate copy-speedup. */
++class CorpusIndex {
++public:
++    ~CorpusIndex() {
++        if (dirty_ && !save_path_.empty() && !ring_.empty())
++            save_file(save_path_);
++    }
++
++    void configure(size_t max_tokens, const std::string& path = "") {
++        ring_.clear();
++        head_.clear();
++        max_tokens_ = max_tokens;
++        write_pos_ = 0;
++        dirty_ = false;
++        save_path_ = path;
++        if (max_tokens_ < 16) {
++            max_tokens_ = 0;
++            return;
++        }
++        ring_.reserve(max_tokens_);
++        head_.assign(kTableSize, kEmpty);
++        if (!save_path_.empty()) load_file(save_path_);
++    }
++
++    bool enabled() const { return max_tokens_ > 0; }
++
++    void ingest(const std::vector<int32_t>& tokens) {
++        if (!enabled() || tokens.empty()) return;
++        for (int32_t tok : tokens) {
++            const uint32_t pos = static_cast<uint32_t>(write_pos_ % max_tokens_);
++            if (ring_.size() < max_tokens_)
++                ring_.push_back(tok);
++            else
++                ring_[pos] = tok;
++            ++write_pos_;
++            if (write_pos_ >= kKeyLen) {
++                const uint64_t h = hash_ring_tail(pos);
++                head_[h & kTableMask] = pos;
++            }
++        }
++        dirty_ = true;
++    }
++
++    int propose(const std::vector<int32_t>& prompt,
++                const std::vector<int32_t>& output,
++                int min_match, int depth,
++                int32_t* out, int* match) const {
++        *match = 0;
++        if (!enabled() || depth <= 0 || ring_.size() < kKeyLen) return 0;
++        const size_t total = prompt.size() + output.size();
++        const int need = std::max(min_match, (int)kKeyLen);
++        if (total < (size_t)need) return 0;
++
++        auto at = [&](size_t idx) -> int32_t {
++            return idx < prompt.size() ? prompt[idx] : output[idx - prompt.size()];
++        };
++
++        uint64_t h = kHashInit;
++        for (size_t i = total - kKeyLen; i < total; ++i)
++            h = mix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(at(i))));
++
++        const uint32_t end_pos = head_[h & kTableMask];
++        if (end_pos == kEmpty || end_pos >= ring_.size()) return 0;
++
++        /* Verify exact backward match up to need tokens without crossing the write seam. */
++        const uint32_t cap = static_cast<uint32_t>(max_tokens_);
++        const uint32_t seam = static_cast<uint32_t>(write_pos_ % max_tokens_);
++        const bool wrapped = write_pos_ >= max_tokens_;
++        int m = 0;
++        for (int i = 0; i < need; ++i) {
++            const uint32_t ridx = (end_pos + cap - static_cast<uint32_t>(i)) % cap;
++            if (ridx >= ring_.size()) break;
++            if (ring_[ridx] != at(total - 1 - static_cast<size_t>(i))) break;
++            ++m;
++            if (wrapped && ridx == seam) break;
++        }
++        if (m < need) return 0;
++
++        /* Copy up to depth subsequent tokens without crossing the write seam. */
++        int copied = 0;
++        for (int k = 1; k <= depth; ++k) {
++            const uint32_t nidx = (end_pos + static_cast<uint32_t>(k)) % cap;
++            if (nidx >= ring_.size()) break;
++            if (wrapped && nidx == seam) break;
++            if (!wrapped && nidx >= write_pos_) break;
++            out[copied++] = ring_[nidx];
++        }
++        if (copied > 0) *match = m;
++        return copied;
++    }
++
++    bool save_file(const std::string& path) const {
++        if (ring_.empty()) return false;
++        const std::string tmp = path + ".tmp";
++        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
++        if (fd < 0) return false;
++        const char magic[8] = {'R','A','D','C','O','R','P','1'};
++        const uint64_t hdr[2] = { write_pos_, static_cast<uint64_t>(ring_.size()) };
++        bool ok = write_all(fd, magic, 8) &&
++                  write_all(fd, hdr, sizeof(hdr)) &&
++                  write_all(fd, ring_.data(), ring_.size() * sizeof(int32_t));
++        ::close(fd);
++        if (!ok) { ::unlink(tmp.c_str()); return false; }
++        return ::rename(tmp.c_str(), path.c_str()) == 0;
++    }
++
++    bool load_file(const std::string& path) {
++        const int fd = ::open(path.c_str(), O_RDONLY);
++        if (fd < 0) return false;
++        char magic[8];
++        uint64_t hdr[2] = {};
++        if (!read_all(fd, magic, 8) || std::string(magic, 8) != "RADCORP1" ||
++            !read_all(fd, hdr, sizeof(hdr))) {
++            ::close(fd);
++            return false;
++        }
++        const uint64_t rsz = hdr[1];
++        if (rsz == 0 || rsz > max_tokens_) { ::close(fd); return false; }
++        std::vector<int32_t> buf(static_cast<size_t>(rsz));
++        if (!read_all(fd, buf.data(), buf.size() * sizeof(int32_t))) {
++            ::close(fd);
++            return false;
++        }
++        ::close(fd);
++        ring_ = std::move(buf);
++        write_pos_ = hdr[0];
++        std::fill(head_.begin(), head_.end(), kEmpty);
++
++        /* Rebuild hash index in chronological order (oldest -> newest) without crossing seam. */
++        const bool wrapped = write_pos_ >= max_tokens_ && ring_.size() == max_tokens_;
++        const size_t oldest = wrapped ? static_cast<size_t>(write_pos_ % max_tokens_) : 0;
++        for (size_t step = 0; step < ring_.size(); ++step) {
++            if (step + 1 < kKeyLen) continue;
++            const uint32_t pos = static_cast<uint32_t>((oldest + step) % ring_.size());
++            head_[hash_ring_tail(pos) & kTableMask] = pos;
++        }
++        dirty_ = false;
++        return true;
++    }
++
++private:
++    static constexpr uint32_t kKeyLen = 4;
++    static constexpr uint32_t kTableSize = 1u << 19; /* 512K slots (2 MiB) */
++    static constexpr uint32_t kTableMask = kTableSize - 1u;
++    static constexpr uint32_t kEmpty = 0xFFFFFFFFu;
++    static constexpr uint64_t kHashInit = 0x9e3779b97f4a7c15ULL;
++
++    size_t max_tokens_ = 0;
++    uint64_t write_pos_ = 0;
++    bool dirty_ = false;
++    std::string save_path_;
++    std::vector<int32_t> ring_;
++    std::vector<uint32_t> head_;
++
++    static uint64_t mix64(uint64_t x) {
++        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
++        x ^= x >> 27; x *= 0x94d049bb133111ebULL;
++        return x ^ (x >> 31);
++    }
++
++    uint64_t hash_ring_tail(uint32_t end_pos) const {
++        uint64_t h = kHashInit;
++        const uint32_t cap = static_cast<uint32_t>(max_tokens_);
++        for (uint32_t i = kKeyLen; i-- > 0;) {
++            const uint32_t idx = (end_pos + cap - i) % cap;
++            h = mix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(ring_[idx])));
++        }
++        return h;
++    }
++
++    static bool write_all(int fd, const void* data, size_t n) {
++        const auto* p = static_cast<const uint8_t*>(data);
++        while (n > 0) {
++            const ssize_t w = ::write(fd, p, n);
++            if (w < 0) {
++                if (errno == EINTR) continue;
++                return false;
++            }
++            if (w == 0) return false;
++            p += w; n -= static_cast<size_t>(w);
++        }
++        return true;
++    }
++
++    static bool read_all(int fd, void* data, size_t n) {
++        auto* p = static_cast<uint8_t*>(data);
++        while (n > 0) {
++            const ssize_t r = ::read(fd, p, n);
++            if (r < 0) {
++                if (errno == EINTR) continue;
++                return false;
++            }
++            if (r == 0) return false;
++            p += r; n -= static_cast<size_t>(r);
++        }
++        return true;
++    }
++};
++
++} /* namespace rad */
+diff --git a/core/sched/scheduler.cpp b/core/sched/scheduler.cpp
+index 609887d..1d102e3 100644
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -174,6 +174,18 @@ int Scheduler::set_draft_hybrid_match(int v) {
+     return hybrid_match_;
+ }
+ 
++int Scheduler::set_draft_hybrid_agree(int v) {
++    std::lock_guard<std::mutex> lk(mu_);
++    if (v >= 0 && v <= (int)RAD_SCHED_MAX_SPEC) hybrid_agree_ = v;
++    return hybrid_agree_;
++}
++
++int Scheduler::set_draft_hybrid_depth(int v) {
++    std::lock_guard<std::mutex> lk(mu_);
++    if (v >= 0 && v <= (int)RAD_SCHED_MAX_SPEC) hybrid_depth_ = v;
++    return hybrid_depth_;
++}
++
+ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCache* pc,
+                     const std::vector<BatchBuilder::RankIO>& ranks, const ChunkGeometry* geo) {
+     if (!kv || !pc) return RAD_E_INVAL;
+@@ -522,6 +534,13 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
+         dp.backoff = std::clamp(cfg.draft_probe_backoff, 0, DraftController::kBackoffMax);
+         hybrid_ = cfg.draft_hybrid;
+         hybrid_match_ = std::clamp(cfg.draft_hybrid_match, 1, 256);
++        hybrid_agree_ = std::clamp(cfg.draft_hybrid_agree, 0, (int)RAD_SCHED_MAX_SPEC);
++        hybrid_depth_ = std::clamp(cfg.draft_hybrid_depth, 0, (int)RAD_SCHED_MAX_SPEC);
++        if (hybrid_depth_ > cfg.n_spec)
++            RAD_WARN("--draft-hybrid-depth %d exceeds --num-speculative-tokens %d; clamping to %d",
++                     hybrid_depth_, cfg.n_spec, cfg.n_spec);
++        if (hybrid_ && cfg.draft_hybrid_corpus_tokens > 0)
++            corpus_.configure((size_t)cfg.draft_hybrid_corpus_tokens, cfg.draft_hybrid_corpus_file);
+         if (dp.depth0 && !dp.adapt)
+             RAD_WARN("--draft-depth0 on: depth 0 acts only under the adaptive window, which is off "
+                      "(--draft-window)");
+@@ -1111,6 +1130,10 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
+     /* What a slot did, kept apart from the model's totals: the adapter a finished row ran under
+      * took the model's compute, and a view that attributes work by adapter reads these. */
+     if (st == ReqState::Finished) {
++        if (corpus_.enabled() && s.req && !s.req->embed) {
++            corpus_.ingest(s.req->prompt);
++            corpus_.ingest(s.req->output);
++        }
+         const int32_t sl = s.req->lora_slot;
+         if (sl >= 0 && sl < SchedMetrics::MAX_LORA_SLOTS) {
+             SchedMetrics::LoraCount& L = m_.loras[sl];
+@@ -1723,6 +1746,11 @@ int Scheduler::lookup_into(SchedReq& s, int depth, int32_t* out, int* match, int
+     const int n = s.ngram_ix.propose(seq, cfg_.spec_ngram_min, cfg_.spec_ngram_max, depth, out, &m,
+                                      match_cap);
+     *match = n > 0 && m > 0 ? m : 0;
++    if ((n <= 0 || *match < match_cap) && corpus_.enabled()) {
++        int cm = 0;
++        const int cn = corpus_.propose(r.prompt, r.output, match_cap, depth, out, &cm);
++        if (cn > 0 && cm >= match_cap) { *match = cm; return cn; }
++    }
+     return n;
+ }
+ 
+@@ -3212,11 +3240,17 @@ const RadBatch* Scheduler::step(int* status) {
+                 }
+             } else if (hybrid_on() && draft_.head_runs()) {
+                 /* The hybrid (scheduler.h): the head proposed; a long lookup match takes the
+-                 * window instead, the whole of it. */
++                 * window instead (clamped to cfg_.n_spec / verify_rows_ - 1). */
+                 int32_t look[RAD_SCHED_MAX_SPEC];
+                 int match = 0;
+-                const int k = lookup_into(s, draft_.next_depth(), look, &match, hybrid_match_);
+-                if (k > 0 && match >= hybrid_match_) {
++                const int k = lookup_into(s, hybrid_want_depth(), look, &match, hybrid_match_);
++                bool agreed = true;
++                if (hybrid_agree_ > 0) {
++                    agreed = (k >= hybrid_agree_ && s.n_draft >= hybrid_agree_);
++                    for (int j = 0; agreed && j < hybrid_agree_; ++j)
++                        if (look[j] != s.draft[j]) agreed = false;
++                }
++                if (k > 0 && match >= hybrid_match_ && agreed) {
+                     for (int j = 0; j < k; ++j) s.draft[j] = look[j];
+                     s.n_draft = k;
+                     ngram = true;
+@@ -4042,7 +4076,7 @@ const RadBatch* Scheduler::step_next_locked() {
+             if (!s.req || !s.req->may_speculate) continue;
+             int32_t look[RAD_SCHED_MAX_SPEC];
+             int match = 0;
+-            if (lookup_into(s, draft_.next_depth(), look, &match, hybrid_match_) > 0 &&
++            if (lookup_into(s, hybrid_want_depth(), look, &match, hybrid_match_) > 0 &&
+                 match >= hybrid_match_) {
+                 ++hybrid_unahead_;
+                 return nullptr;
+diff --git a/core/sched/scheduler.h b/core/sched/scheduler.h
+index 09a53f8..d04c0c9 100644
+--- a/core/sched/scheduler.h
++++ b/core/sched/scheduler.h
+@@ -28,6 +28,8 @@
+ #include <mutex>
+ #include <unordered_map>
+ 
++#include "sched/corpus_index.h"
++
+ namespace rad {
+ 
+ /* The scheduler's own per-request state. Request (rad_core.h) is shared across components and
+@@ -639,10 +641,14 @@ public:
+     int      set_draft_probe(int v);
+     int      set_draft_hybrid(int v);
+     int      set_draft_hybrid_match(int v);
++    int      set_draft_hybrid_agree(int v);
++    int      set_draft_hybrid_depth(int v);
+     /* The hybrid's counts: steps whose proposal for a sequence was the lookup's, the head's, and
+      * steps not issued ahead because of a long match. */
+     bool     hybrid_enabled() const { return hybrid_on(); }
+     int      hybrid_match() const { return hybrid_match_; }
++    int      hybrid_agree() const { return hybrid_agree_; }
++    int      hybrid_depth() const { return hybrid_depth_; }
+     int64_t  hybrid_lookups() const { return hybrid_lookup_; }
+     int64_t  hybrid_heads() const { return hybrid_head_; }
+     int64_t  hybrid_unahead() const { return hybrid_unahead_; }
+@@ -878,6 +884,14 @@ private:
+      * of this runs: hybrid_on() is false at both sites. */
+     bool    hybrid_ = false;
+     int     hybrid_match_ = LookupGate::kLongMatch;
++    int     hybrid_agree_ = 0;
++    int     hybrid_depth_ = 0;
++    CorpusIndex corpus_;
++    int     hybrid_want_depth() const {
++        const int hard_cap = std::min((int)cfg_.n_spec, verify_rows_ - 1);
++        if (hybrid_depth_ <= 0) return std::min(draft_.next_depth(), hard_cap);
++        return std::min(std::max(draft_.next_depth(), hybrid_depth_), hard_cap);
++    }
+     int64_t hybrid_lookup_ = 0, hybrid_head_ = 0, hybrid_unahead_ = 0;
+     bool    hybrid_on() const { return hybrid_ && draft_head_ && debug_oracle_.empty(); }
+     /* The deployment declares a draft head (serial or block) that drafts chains. Not a tree head:
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index 2348e37..e780243 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -634,6 +634,10 @@ TEST(draft_depth0_hybrid_and_dspark_walk_take_their_ranges) {
+     CHECK_EQ(d.draft_probe, 16);
+     CHECK_EQ(d.draft_probe_backoff, 0);
+     CHECK_EQ(d.draft_hybrid_match, 8);
++    CHECK_EQ(d.draft_hybrid_agree, 0);
++    CHECK_EQ(d.draft_hybrid_depth, 0);
++    CHECK_EQ(d.draft_hybrid_corpus_tokens, 0);
++    CHECK(d.draft_hybrid_corpus_file.empty());
+     Config c;
+     CHECK_EQ(parse({ "--draft-depth0", "on", "--draft-probe", "4096", "--draft-probe-backoff", "8",
+                      "--draft-hybrid", "on", "--draft-hybrid-match", "256", "--dspark-walk", "on" },
+@@ -646,6 +650,16 @@ TEST(draft_depth0_hybrid_and_dspark_walk_take_their_ranges) {
+     CHECK_EQ(parse({ "--draft-probe", "1" }, &e), RAD_E_INVAL);
+     CHECK_EQ(parse({ "--draft-probe-backoff", "9" }, &e), RAD_E_INVAL);
+     CHECK_EQ(parse({ "--draft-hybrid-match", "0" }, &e), RAD_E_INVAL);
++    CHECK_EQ(parse({ "--draft-hybrid-agree", "1", "--draft-hybrid-depth", "7",
++                     "--draft-hybrid-corpus-tokens", "262144",
++                     "--draft-hybrid-corpus-file", "/tmp/c.bin" }, &c), RAD_OK);
++    CHECK_EQ(c.draft_hybrid_agree, 1);
++    CHECK_EQ(c.draft_hybrid_depth, 7);
++    CHECK_EQ(c.draft_hybrid_corpus_tokens, 262144);
++    CHECK_EQ(c.draft_hybrid_corpus_file, "/tmp/c.bin");
++    CHECK_EQ(parse({ "--draft-hybrid-agree", "-1" }, &e), RAD_E_INVAL);
++    CHECK_EQ(parse({ "--draft-hybrid-depth", "65" }, &e), RAD_E_INVAL);
++    CHECK_EQ(parse({ "--draft-hybrid-corpus-tokens", "-1" }, &e), RAD_E_INVAL);
+     CHECK_EQ(parse({ "--draft-depth0", "1" }, &e), RAD_E_INVAL);
+ }
+ 
+
+base-commit: 45bdf760b6269c60f172a84ff5cad84107717569
+-- 
+2.53.0
+
